@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="no">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Pixel Wave (advection)</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: #111;
+        overflow: hidden;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      .cta {
+        position: fixed;
+        left: 16px;
+        bottom: 16px;
+        background: #000a;
+        color: #fff;
+        padding: 0.6rem 0.9rem;
+        border: 1px solid #333;
+        font: 600 14px/1 system-ui, Segoe UI, Roboto, Helvetica, Arial;
+        border-radius: 6px;
+        letter-spacing: 0.04em;
+      }
+      .audio-btn {
+        position: fixed;
+        right: 16px;
+        bottom: 16px;
+        z-index: 20;
+        cursor: pointer;
+        background: #0b1220;
+        color: #e7f2ff;
+        border: 1px solid #223047;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font: 600 14px/1 ui-monospace, SFMono-Regular, Menlo, Consolas,
+          monospace;
+        letter-spacing: 0.02em;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      }
+      .audio-btn[aria-pressed="true"] {
+        background: #17263b;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="grid"></canvas>
+    <div class="cta">Klikk / trykk for å bytte frase</div>
+    <button id="audioBtn" class="audio-btn" aria-pressed="false">▶ Play</button>
+
+    <script>
+      /* ==================== KONFIG ==================== */
+      const PHRASES = [
+        "DO MORE",
+        "BUILD WITH WORDS",
+        "MAKE IT WEIRD",
+        "GLITCH IS A FEATURE",
+        "EVERYTHING IS REAL!",
+        "CODE THE FUTURE",
+        "PIXEL PERFECT",
+      ];
+
+      const DESIRED_CELL = 14; // px
+      const GAP = 2; // visuell marg i hver celle
+      const BORDER = 1; // outline-tykkelse
+      const TEXT_FIT = 0.78;
+      const TEXT_LINE_HEIGHT = 1.0;
+      const TEXT_WEIGHT = 900;
+      const HOLD_PER_PHRASE = 2600;
+
+      const TEXT_BG_PAD = 4; // celler rundt tekstbakplate
+      const FORCE_TEXT_WHITE = true;
+
+      /* — Pixel-wave “fysikk” — */
+      const STEP_MS = 55; // flytt celler hver N ms
+      const CREST_X = 0.5; // toppunkt ved 50% bredde
+      const UP_STRENGTH = 1.0; // opp på venstre side
+      const RIGHT_DRIFT = 1.0; // drift mot høyre
+      const DOWN_STRENGTH = 1.0; // ned etter toppen
+      const CREST_CURVE = 0.9; // kurve opp mot toppen
+      const CREST_MAX = 0.7; // maks høyde (andel ROWS)
+      const RIGHT_DECAY = 0.3; // høyde helt til høyre
+      const RIGHT_DIAGONAL = 0.45; // ekstra diagonal ned mot høyre
+
+      // — Venstre stor masse + forbudssone i øvre venstre —
+      const FORBID_LEFT_X = 0.42; // venstre 42% bredde holdes tomt i en trekant
+      const FORBID_LEFT_TOP = 0.4; // øvre 40% høyde i den trekanten
+      const LEFT_MASS_X = 0.48; // hvor langt inn vi bygger venstre-kilen
+
+      // injeksjon (stor masse nede til venstre)
+      const INJECT_ROWS = 0.85; // hvor mye av høyden nedenfra vi kan injisere
+      const INJECT_DENSITY = 0.92; // tetthet på injeksjon
+
+      const COLOR_CHANCE_LEFT = 0.18; // (ikke brukt aktivt her, men beholdes)
+      const COLOR_CHANCE_RIGHT = 0.6; // fargeandel i høyresone
+      const OUTLINE_RATIO = 0.35; // andel hvite som får kant
+
+      /* States: 0=svart, 1=hvit, 2=hvit+kant, 3=farge */
+      const S_BLACK = 0,
+        S_WHITE = 1,
+        S_OUT = 2,
+        S_COL = 3;
+
+      /* ==================== SETUP ==================== */
+      const cvs = document.getElementById("grid");
+      const ctx = cvs.getContext("2d", { alpha: false });
+      let W, H, COLS, ROWS, CELL;
+
+      let currentPhraseIdx = 0;
+      let nextPhraseTime = 0;
+
+      const off = document.createElement("canvas");
+      const octx = off.getContext("2d");
+      let textMask = [],
+        textBounds = { minx: 0, maxx: 0, miny: 0, maxy: 0 };
+
+      let A, B; // double buffer
+      let lastStep = 0;
+
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const rint = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
+
+      function resize() {
+        const vw = innerWidth,
+          vh = innerHeight;
+        COLS = Math.max(48, Math.floor(vw / DESIRED_CELL));
+        ROWS = Math.max(24, Math.floor(vh / DESIRED_CELL));
+        CELL = Math.floor(Math.min(vw / COLS, vh / ROWS));
+        W = COLS * CELL;
+        H = ROWS * CELL;
+        cvs.width = W;
+        cvs.height = H;
+        A = new Uint8Array(COLS * ROWS);
+        B = new Uint8Array(COLS * ROWS);
+        A.fill(0);
+        B.fill(0);
+        rasterizeText(PHRASES[currentPhraseIdx]);
+      }
+
+      function rasterizeText(str) {
+        const padX = Math.floor(W * (1 - TEXT_FIT) * 0.5);
+        const usableW = W - padX * 2;
+        off.width = W;
+        off.height = H;
+        octx.clearRect(0, 0, W, H);
+        let fontSize = (usableW / Math.max(1, String(str).length)) * 1.55;
+        fontSize = clamp(fontSize, 24, H * 0.28);
+        octx.fillStyle = "#fff";
+        octx.textBaseline = "middle";
+        octx.textAlign = "center";
+        octx.font = `${TEXT_WEIGHT} ${Math.floor(
+          fontSize
+        )}px system-ui, Segoe UI, Roboto, Arial, sans-serif`;
+        const cx = W / 2,
+          cy = H / 2;
+        const lines = String(str).split("\n");
+        const lh = fontSize * TEXT_LINE_HEIGHT;
+        const totalH = (lines.length - 1) * lh;
+        lines.forEach((ln, i) =>
+          octx.fillText(ln, cx, cy - totalH * 0.5 + i * lh)
+        );
+        const img = octx.getImageData(0, 0, W, H).data;
+        textMask = new Array(COLS * ROWS).fill(false);
+        let minx = COLS,
+          maxx = 0,
+          miny = ROWS,
+          maxy = 0;
+        for (let gy = 0; gy < ROWS; gy++) {
+          for (let gx = 0; gx < COLS; gx++) {
+            const px = Math.floor(gx * CELL + CELL * 0.5);
+            const py = Math.floor(gy * CELL + CELL * 0.5);
+            const a = img[(py * W + px) * 4 + 3];
+            if (a > 32) {
+              textMask[gy * COLS + gx] = true;
+              if (gx < minx) minx = gx;
+              if (gx > maxx) maxx = gx;
+              if (gy < miny) miny = gy;
+              if (gy > maxy) maxy = gy;
+            }
+          }
+        }
+        textBounds = { minx, maxx, miny, maxy };
+      }
+
+      /* ==================== FELT & ADVEKSJON ==================== */
+      function crestYForX(gx) {
+        const u = gx / COLS;
+        const peakX = CREST_X;
+        const leftGrow = Math.pow(clamp(u / peakX, 0, 1), CREST_CURVE);
+        const rightFall = u > peakX ? (u - peakX) / (1 - peakX) : 0;
+        const maxY = ROWS * CREST_MAX;
+        const fallY = ROWS * RIGHT_DECAY;
+        return u <= peakX
+          ? maxY * leftGrow
+          : maxY +
+              (fallY - maxY) * rightFall +
+              RIGHT_DIAGONAL * ROWS * rightFall;
+      }
+
+      function velocity(gx, gy) {
+        const peakCol = Math.floor(COLS * CREST_X);
+        if (gx < peakCol) return { dx: +RIGHT_DRIFT, dy: -UP_STRENGTH };
+        return { dx: +RIGHT_DRIFT, dy: +DOWN_STRENGTH };
+      }
+
+      // tom trekant i øvre venstre som alltid cleares
+      function clearForbiddenZone(buf) {
+        const maxX = Math.floor(COLS * FORBID_LEFT_X);
+        const topH = Math.floor(ROWS * FORBID_LEFT_TOP);
+        for (let gx = 0; gx <= maxX; gx++) {
+          const t = 1 - gx / Math.max(1, maxX);
+          const yLine = Math.floor(topH * t);
+          for (let gy = 0; gy <= yLine; gy++) {
+            buf[gy * COLS + gx] = S_BLACK;
+          }
+        }
+      }
+
+      // injiser stor masse nede til venstre (aldri i forbudssonen)
+      function injectSources() {
+        const massMaxX = Math.floor(COLS * LEFT_MASS_X);
+        const injectFrom = ROWS - Math.floor(ROWS * INJECT_ROWS);
+        for (let gx = 0; gx <= massMaxX; gx++) {
+          const t = 1 - gx / Math.max(1, massMaxX);
+          const forbidTop = Math.floor(ROWS * FORBID_LEFT_TOP * t);
+          const startY = Math.max(injectFrom, forbidTop + 1);
+          for (let gy = startY; gy < ROWS; gy++) {
+            if (Math.random() < INJECT_DENSITY) {
+              A[gy * COLS + gx] =
+                Math.random() < OUTLINE_RATIO ? S_OUT : S_WHITE;
+            }
+          }
+        }
+      }
+
+      // flytt celler (dobbelbuffer)
+      function stepAdvection() {
+        // rens A først (i tilfelle noe har drevet inn i forbudssonen)
+        clearForbiddenZone(A);
+
+        B.fill(0);
+
+        for (let gy = 0; gy < ROWS; gy++) {
+          for (let gx = 0; gx < COLS; gx++) {
+            const s = A[gy * COLS + gx];
+            if (!s) continue;
+
+            // tekst bevares
+            if (textMask[gy * COLS + gx]) {
+              B[gy * COLS + gx] = s;
+              continue;
+            }
+
+            const v = velocity(gx, gy);
+            const nx = clamp(Math.round(gx + Math.sign(v.dx)), 0, COLS - 1);
+            let ny = gy + Math.sign(v.dy);
+
+            // press opp mot crest på venstre
+            const crestY = crestYForX(gx);
+            if (gx < COLS * CREST_X) ny = Math.min(gy - 1, Math.floor(crestY));
+
+            // etter midten → nedover + ekstra diagonal
+            if (gx >= COLS * CREST_X) ny = clamp(gy + 1, 0, ROWS - 1);
+            if (gx > COLS * CREST_X)
+              ny = clamp(
+                ny +
+                  ((gx - COLS * CREST_X) / (COLS * 0.5) > Math.random()
+                    ? 1
+                    : 0),
+                0,
+                ROWS - 1
+              );
+
+            const bi = ny * COLS + nx;
+            if (!B[bi]) B[bi] = s;
+            else {
+              const bi2 = gy * COLS + nx;
+              if (!B[bi2]) B[bi2] = s;
+              else {
+                const bi3 = ny * COLS + gx;
+                if (!B[bi3]) B[bi3] = s;
+                else B[gy * COLS + gx] = s;
+              }
+            }
+          }
+        }
+
+        // mer farge/glitch i høyre halvdel
+        for (let gy = 0; gy < ROWS; gy++) {
+          for (let gx = Math.floor(COLS * 0.5); gx < COLS; gx++) {
+            const i = gy * COLS + gx;
+            if (!B[i] && Math.random() < 0.02) {
+              B[i] = Math.random() < COLOR_CHANCE_RIGHT ? S_COL : S_OUT;
+            }
+          }
+        }
+
+        // rens B også (garantér tomt øvre venstre hjørne)
+        clearForbiddenZone(B);
+
+        const T = A;
+        A = B;
+        B = T;
+      }
+
+      /* ==================== RENDER ==================== */
+      function drawCells() {
+        ctx.fillStyle = "#111";
+        ctx.fillRect(0, 0, W, H);
+
+        // bølge
+        for (let gy = 0; gy < ROWS; gy++) {
+          for (let gx = 0; gx < COLS; gx++) {
+            const s = A[gy * COLS + gx];
+            if (!s) continue;
+            const x = gx * CELL,
+              y = gy * CELL;
+            if (s === S_WHITE) {
+              ctx.fillStyle = "#fff";
+              ctx.fillRect(x, y, CELL - GAP, CELL - GAP);
+            } else if (s === S_OUT) {
+              ctx.fillStyle = "#fff";
+              ctx.fillRect(x, y, CELL - GAP, CELL - GAP);
+              ctx.lineWidth = BORDER;
+              ctx.strokeStyle = "#000";
+              ctx.strokeRect(
+                x + BORDER * 0.5,
+                y + BORDER * 0.5,
+                CELL - GAP - BORDER,
+                CELL - GAP - BORDER
+              );
+            } else if (s === S_COL) {
+              const a = 0.3 + Math.random() * 0.4;
+              const r = rint(0, 255),
+                g = rint(0, 255),
+                b = rint(0, 255);
+              ctx.fillStyle = `rgba(${r},${g},${b},${a.toFixed(2)})`;
+              ctx.fillRect(x, y, CELL - GAP, CELL - GAP);
+            }
+          }
+        }
+
+        // tekstbakplate over bølgen
+        if (textBounds.maxx > textBounds.minx) {
+          const pad = TEXT_BG_PAD;
+          const x = (textBounds.minx - pad) * CELL;
+          const y = (textBounds.miny - pad) * CELL;
+          const w = (textBounds.maxx - textBounds.minx + 1 + pad * 2) * CELL;
+          const h = (textBounds.maxy - textBounds.miny + 1 + pad * 2) * CELL;
+          ctx.fillStyle = "#000";
+          ctx.fillRect(x, y, w, h);
+        }
+
+        // tekst øverst
+        for (let gy = 0; gy < ROWS; gy++) {
+          for (let gx = 0; gx < COLS; gx++) {
+            const i = gy * COLS + gx;
+            if (!textMask[i]) continue;
+            const x = gx * CELL,
+              y = gy * CELL;
+            const outline = FORCE_TEXT_WHITE && (gx + gy) % 5 === 0;
+            ctx.fillStyle = "#fff";
+            ctx.fillRect(x, y, CELL - GAP, CELL - GAP);
+            if (outline) {
+              ctx.lineWidth = BORDER;
+              ctx.strokeStyle = "#000";
+              ctx.strokeRect(
+                x + BORDER * 0.5,
+                y + BORDER * 0.5,
+                CELL - GAP - BORDER,
+                CELL - GAP - BORDER
+              );
+            }
+          }
+        }
+      }
+
+      /* ==================== MAIN LOOP ==================== */
+      function loop(now) {
+        if (!lastStep) lastStep = now;
+        const elapsed = now - lastStep;
+        if (elapsed >= STEP_MS) {
+          injectSources(); // stor venstrekile fra bunn
+          stepAdvection(); // flytt alt i feltretningene
+          lastStep = now;
+        }
+        drawCells();
+
+        if (now >= nextPhraseTime) {
+          nextPhraseTime = now + HOLD_PER_PHRASE;
+          currentPhraseIdx = (currentPhraseIdx + 1) % PHRASES.length;
+          rasterizeText(PHRASES[currentPhraseIdx]);
+        }
+        requestAnimationFrame(loop);
+      }
+
+      /* ==================== INIT/UX ==================== */
+      addEventListener("pointerdown", () => {
+        currentPhraseIdx = (currentPhraseIdx + 1) % PHRASES.length;
+        rasterizeText(PHRASES[currentPhraseIdx]);
+        nextPhraseTime = performance.now() + HOLD_PER_PHRASE;
+      });
+      addEventListener("resize", resize);
+
+      resize();
+      nextPhraseTime = performance.now() + HOLD_PER_PHRASE;
+      requestAnimationFrame(loop);
+    </script>
+
+    <!-- —— Lyd: chiptune mini m/ play/pause —— -->
+    <script>
+      (() => {
+        let ctx = null,
+          master = null,
+          playing = false,
+          seqTimer = null;
+        let bpm = 120;
+        const steps = 32,
+          A4 = 440,
+          toFreq = (n) => A4 * Math.pow(2, (n - 69) / 12);
+        const scale = [0, 3, 5, 7, 10, 12, 15];
+        const lead = Array.from({ length: steps }, (_, i) =>
+          i % 4 === 0 ? 60 + scale[(i / 4) % scale.length | 0] : null
+        );
+        const bass = Array.from({ length: steps }, (_, i) =>
+          i % 8 === 0 ? 36 + [0, -5, -3, -7][(i / 8) % 4] : null
+        );
+        const hat = Array.from({ length: steps }, (_, i) => i % 2 === 0);
+        const snr = Array.from({ length: steps }, (_, i) => i % 8 === 4);
+        const btn = document.getElementById("audioBtn");
+
+        btn.addEventListener("click", async () => {
+          if (!playing) {
+            await startAudio();
+            btn.textContent = "❚❚ Pause";
+            btn.setAttribute("aria-pressed", "true");
+          } else {
+            stopAudio();
+            btn.textContent = "▶ Play";
+            btn.setAttribute("aria-pressed", "false");
+          }
+        });
+
+        async function startAudio() {
+          ctx = new (window.AudioContext || window.webkitAudioContext)();
+          await ctx.resume();
+          master = ctx.createGain();
+          master.gain.value = 0.85;
+          master.connect(ctx.destination);
+          startSequencer();
+          playing = true;
+        }
+        function stopAudio() {
+          clearInterval(seqTimer);
+          if (ctx) {
+            ctx.close();
+            ctx = null;
+          }
+          playing = false;
+        }
+
+        function env(ctx, t, a = 0.003, d = 0.06, s = 0.6, r = 0.12, peak = 1) {
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0, t);
+          g.gain.linearRampToValueAtTime(peak, t + a);
+          g.gain.linearRampToValueAtTime(peak * s, t + a + d);
+          g.gain.linearRampToValueAtTime(0, t + a + d + r);
+          return g;
+        }
+        function square(
+          ctx,
+          dest,
+          freq,
+          time,
+          lenA = 0.1,
+          rel = 0.18,
+          vibr = 0.002,
+          depth = 5
+        ) {
+          const o = ctx.createOscillator();
+          o.type = "square";
+          const g = env(ctx, time, 0.002, lenA, 0.45, rel, 0.9);
+          if (vibr > 0 && depth > 0) {
+            const lfo = ctx.createOscillator();
+            lfo.type = "sine";
+            lfo.frequency.value = depth;
+            const lg = ctx.createGain();
+            lg.gain.value = vibr * 1200;
+            lfo.connect(lg).connect(o.detune);
+            lfo.start(time);
+            lfo.stop(time + lenA + rel + 0.1);
+          }
+          o.frequency.setValueAtTime(freq, time);
+          o.connect(g).connect(dest);
+          o.start(time);
+          o.stop(time + lenA + rel + 0.2);
+        }
+        function tri(ctx, dest, freq, time, len = 0.22) {
+          const o = ctx.createOscillator();
+          o.type = "triangle";
+          const g = env(ctx, time, 0.003, 0.05, 0.65, len, 0.9);
+          o.frequency.setValueAtTime(freq, time);
+          o.connect(g).connect(dest);
+          o.start(time);
+          o.stop(time + len + 0.2);
+        }
+        function noise(ctx, dest, time, len = 0.05, cutoff = 6000) {
+          const sr = ctx.sampleRate,
+            n = Math.floor(sr * len);
+          const b = ctx.createBuffer(1, n, sr),
+            d = b.getChannelData(0);
+          for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+          const s = ctx.createBufferSource();
+          s.buffer = b;
+          const g = env(ctx, time, 0.001, 0.02, 0.0, len, 0.9);
+          const f = ctx.createBiquadFilter();
+          f.type = "highpass";
+          f.frequency.value = cutoff;
+          s.connect(g).connect(f).connect(dest);
+          s.start(time);
+          s.stop(time + len + 0.01);
+        }
+        function startSequencer() {
+          let stepIdx = 0;
+          const spb = 60 / bpm,
+            stepDur = spb / 4,
+            lookAhead = 0.12;
+          function trig(time, i) {
+            if (lead[i] != null) {
+              const base = lead[i],
+                arp = [0, 7, 12];
+              arp.forEach((off, k) =>
+                square(
+                  ctx,
+                  master,
+                  toFreq(base + off),
+                  time + k * 0.04,
+                  0.12,
+                  0.22,
+                  0.003,
+                  5.5
+                )
+              );
+            }
+            if (bass[i] != null) tri(ctx, master, toFreq(bass[i]), time, 0.22);
+            if (hat[i]) noise(ctx, master, time, 0.03, 8000);
+            if (snr[i]) {
+              noise(ctx, master, time, 0.08, 4000);
+              square(ctx, master, toFreq(180), time, 0.06, 0.08, 0, 0);
+            }
+          }
+          let nextTime = ctx.currentTime + 0.05;
+          seqTimer = setInterval(() => {
+            while (nextTime < ctx.currentTime + lookAhead) {
+              trig(nextTime, stepIdx % 32);
+              nextTime += stepDur;
+              stepIdx++;
+            }
+          }, 25);
+        }
+      })();
+    </script>
+  </body>
+</html>

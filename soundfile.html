@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="no">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Chiptune Mini — 8-bit WebAudio</title>
+    <style>
+      body {
+        margin: 0;
+        background: #0c0f14;
+        color: #d8f1ff;
+        font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        display: grid;
+        place-items: center;
+        height: 100vh;
+      }
+      .ui {
+        background: #0f1720;
+        border: 1px solid #1f2a38;
+        border-radius: 12px;
+        padding: 16px 18px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+        width: min(720px, 92vw);
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 16px;
+      }
+      button {
+        cursor: pointer;
+        border: 1px solid #2b3a4f;
+        background: #162131;
+        color: #e7f2ff;
+        border-radius: 8px;
+        padding: 10px 14px;
+        margin-right: 8px;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .label {
+        opacity: 0.75;
+        margin-right: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="ui">
+      <h1>Chiptune Mini</h1>
+      <div class="row">
+        <span class="label">Tempo</span>
+        <input id="bpm" type="range" min="80" max="180" value="120" />
+        <span id="bpmv">120</span> BPM
+      </div>
+      <div class="row" style="margin-top: 10px">
+        <button id="play">Play</button>
+        <button id="stop" disabled>Stop</button>
+        <button id="export" disabled>Eksporter WAV</button>
+      </div>
+      <p style="margin-top: 10px; opacity: 0.8">
+        Square-lead m/ arpeggio+vibrato, triangle-bass, noise-hats/snare og
+        enkel bitcrush.
+      </p>
+    </div>
+
+    <script>
+      let ctx,
+        master,
+        playing = false,
+        seqTimer;
+      let bpm = 120;
+      const steps = 32; // 8 bars i 4/4 (16th-notes * 32)
+      const sampleRate = 44100;
+
+      // Skala + noteverdier (C min pentatonic-ish)
+      const scale = [0, 3, 5, 7, 10, 12, 15].map((s) => s); // semitoner fra rot
+      const A4 = 440;
+      const toFreq = (note) => A4 * Math.pow(2, (note - 69) / 12);
+
+      // Mønstre (per 16th)
+      const leadPattern = Array.from({ length: steps }, (_, i) =>
+        i % 4 === 0 ? 60 + scale[(i / 4) % scale.length | 0] : null
+      );
+      const bassPattern = Array.from({ length: steps }, (_, i) =>
+        i % 8 === 0 ? 36 + [0, -5, -3, -7][(i / 8) % 4] : null
+      );
+      const hatPattern = Array.from({ length: steps }, (_, i) => i % 2 === 0);
+      const snrPattern = Array.from({ length: steps }, (_, i) => i % 8 === 4);
+
+      document.getElementById("bpm").oninput = (e) => {
+        bpm = +e.target.value;
+        document.getElementById("bpmv").textContent = bpm;
+      };
+
+      document.getElementById("play").onclick = async () => {
+        if (playing) return;
+        ctx = new (window.AudioContext || window.webkitAudioContext)({
+          sampleRate,
+        });
+        master = ctx.createGain();
+        master.gain.value = 0.85;
+        // enkel “bitcrush” via downsample
+        const crush = ctx.createScriptProcessor(1024, 1, 1);
+        let phase = 0,
+          step = 0,
+          hold = 0;
+        const crushRate = 8000; // Hz
+        crush.onaudioprocess = (e) => {
+          const input = e.inputBuffer.getChannelData(0);
+          const out = e.outputBuffer.getChannelData(0);
+          const ratio = Math.max(1, Math.round(ctx.sampleRate / crushRate));
+          for (let i = 0; i < out.length; i++) {
+            if (hold === 0) {
+              step = input[i];
+              hold = ratio;
+            }
+            out[i] = step;
+            hold--;
+          }
+        };
+        master.connect(crush).connect(ctx.destination);
+
+        startSequencer(ctx, master);
+        playing = true;
+        document.getElementById("play").disabled = true;
+        document.getElementById("stop").disabled = false;
+        document.getElementById("export").disabled = false;
+      };
+
+      document.getElementById("stop").onclick = () => stopAll();
+      function stopAll() {
+        if (!playing) return;
+        clearInterval(seqTimer);
+        ctx && ctx.close();
+        playing = false;
+        document.getElementById("play").disabled = false;
+        document.getElementById("stop").disabled = true;
+        // behold export aktiv hvis du ønsker å resample – enklest å disable:
+        document.getElementById("export").disabled = false;
+      }
+
+      // Sequencer
+      function startSequencer(ctx, dest) {
+        let stepIdx = 0;
+        const spb = 60 / bpm;
+        const stepDur = spb / 4; // 16th
+        const schedAhead = 0.12;
+
+        function trig(time, idx) {
+          // LEAD: square + arpeggio (tre noter raskt)
+          if (leadPattern[idx] != null) {
+            const base = leadPattern[idx];
+            const arp = [0, 7, 12]; // 1, 5, 8
+            arp.forEach((off, k) => {
+              const t = time + k * 0.04;
+              playSquare(
+                ctx,
+                dest,
+                toFreq(base + off),
+                t,
+                0.12,
+                0.22,
+                0.003,
+                5.5
+              ); // attack, release, vibrato, depth
+            });
+          }
+          // BASS: triangle
+          if (bassPattern[idx] != null) {
+            playTri(ctx, dest, toFreq(bassPattern[idx]), time, 0.22);
+          }
+          // HAT: noise kort
+          if (hatPattern[idx]) {
+            playNoise(ctx, dest, time, 0.03, 8000);
+          }
+          // SNARE: noise litt lengre + tone
+          if (snrPattern[idx]) {
+            playNoise(ctx, dest, time, 0.08, 4000);
+            playSquare(ctx, dest, toFreq(180), time, 0.06, 0.08, 0, 0);
+          }
+        }
+
+        let nextTime = ctx.currentTime + 0.05;
+        seqTimer = setInterval(() => {
+          while (nextTime < ctx.currentTime + schedAhead) {
+            trig(nextTime, stepIdx % steps);
+            nextTime += stepDur;
+            stepIdx++;
+          }
+        }, 25);
+      }
+
+      // Synth-byggesteiner
+      function envGain(
+        ctx,
+        t,
+        a = 0.005,
+        d = 0.08,
+        s = 0.6,
+        r = 0.12,
+        peak = 1.0
+      ) {
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(peak, t + a);
+        g.gain.linearRampToValueAtTime(peak * s, t + a + d);
+        g.gain.linearRampToValueAtTime(0, t + a + d + r);
+        return g;
+      }
+      function playSquare(
+        ctx,
+        dest,
+        freq,
+        time,
+        aRel = 0.1,
+        r = 0.2,
+        vibr = 0.002,
+        depth = 4
+      ) {
+        const osc = ctx.createOscillator();
+        osc.type = "square";
+        const g = envGain(ctx, time, 0.002, aRel, 0.4, r, 0.9);
+        // liten filter for “retro” top-cut
+        const filt = ctx.createBiquadFilter();
+        filt.type = "lowpass";
+        filt.frequency.setValueAtTime(6000, time);
+        // vibrato via periodicWave + detune
+        if (vibr > 0 && depth > 0) {
+          const lfo = ctx.createOscillator();
+          lfo.type = "sine";
+          lfo.frequency.setValueAtTime(depth, time);
+          const lfoGain = ctx.createGain();
+          lfoGain.gain.value = vibr * 1200; // cents
+          lfo.connect(lfoGain).connect(osc.detune);
+          lfo.start(time);
+          lfo.stop(time + aRel + r + 0.1);
+        }
+        osc.frequency.setValueAtTime(freq, time);
+        osc.connect(g).connect(filt).connect(dest);
+        osc.start(time);
+        osc.stop(time + aRel + r + 0.2);
+      }
+      function playTri(ctx, dest, freq, time, len = 0.25) {
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        const g = envGain(ctx, time, 0.003, 0.05, 0.65, len, 0.9);
+        const filt = ctx.createBiquadFilter();
+        filt.type = "lowpass";
+        filt.frequency.setValueAtTime(3000, time);
+        osc.frequency.setValueAtTime(freq, time);
+        osc.connect(g).connect(filt).connect(dest);
+        osc.start(time);
+        osc.stop(time + len + 0.2);
+      }
+      function playNoise(ctx, dest, time, len = 0.05, cutoff = 6000) {
+        const bufferSize = Math.floor(sampleRate * len);
+        const buffer = ctx.createBuffer(1, bufferSize, sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) {
+          data[i] = Math.random() * 2 - 1;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buffer;
+        const g = envGain(ctx, time, 0.001, 0.02, 0.0, len, 0.9);
+        const filt = ctx.createBiquadFilter();
+        filt.type = "highpass";
+        filt.frequency.setValueAtTime(cutoff, time);
+        src.connect(g).connect(filt).connect(dest);
+        src.start(time);
+        src.stop(time + len + 0.01);
+      }
+
+      // Eksporter som WAV via OfflineAudioContext
+      document.getElementById("export").onclick = async () => {
+        const bars = 8;
+        const octx = new OfflineAudioContext(2, sampleRate * 60, sampleRate);
+        const gain = octx.createGain();
+        gain.gain.value = 0.9;
+        gain.connect(octx.destination);
+
+        // ny sekvens renderes “offline” i ett jafs
+        const spb = 60 / bpm;
+        const stepDur = spb / 4;
+        let t = 0;
+        for (let i = 0; i < steps; i++) {
+          // samme trig-logikk som live:
+          if (leadPattern[i] != null) {
+            const base = leadPattern[i],
+              arp = [0, 7, 12];
+            arp.forEach((off, k) =>
+              playSquare(
+                octx,
+                gain,
+                toFreq(base + off),
+                t + k * 0.04,
+                0.12,
+                0.22,
+                0.003,
+                5.5
+              )
+            );
+          }
+          if (bassPattern[i] != null)
+            playTri(octx, gain, toFreq(bassPattern[i]), t, 0.22);
+          if (hatPattern[i]) playNoise(octx, gain, t, 0.03, 8000);
+          if (snrPattern[i]) {
+            playNoise(octx, gain, t, 0.08, 4000);
+            playSquare(octx, gain, toFreq(180), t, 0.06, 0.08, 0, 0);
+          }
+          t += stepDur;
+        }
+
+        const buf = await octx.startRendering();
+        const wav = bufferToWav(buf);
+        const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "chiptune-mini.wav";
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      // WAV-encoder
+      function bufferToWav(buffer) {
+        const numCh = buffer.numberOfChannels;
+        const len = buffer.length * numCh * 2 + 44;
+        const out = new ArrayBuffer(len);
+        const view = new DataView(out);
+
+        function writeUTF8(offset, s) {
+          for (let i = 0; i < s.length; i++)
+            view.setUint8(offset + i, s.charCodeAt(i));
+        }
+        let pos = 0;
+        writeUTF8(0, "RIFF");
+        view.setUint32(4, len - 8, true);
+        writeUTF8(8, "WAVE");
+        writeUTF8(12, "fmt ");
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, numCh, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * numCh * 2, true);
+        view.setUint16(32, numCh * 2, true);
+        view.setUint16(34, 16, true);
+        writeUTF8(36, "data");
+        view.setUint32(40, len - 44, true);
+        pos = 44;
+
+        const channels = [];
+        for (let ch = 0; ch < numCh; ch++)
+          channels.push(buffer.getChannelData(ch));
+        const interleaved = new Float32Array(buffer.length * numCh);
+        for (let i = 0; i < buffer.length; i++) {
+          for (let ch = 0; ch < numCh; ch++)
+            interleaved[i * numCh + ch] = channels[ch][i];
+        }
+        let idx = 0;
+        for (let i = 0; i < interleaved.length; i++, pos += 2) {
+          let s = Math.max(-1, Math.min(1, interleaved[i]));
+          view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        }
+        return out;
+      }
+    </script>
+  </body>
+</html>
